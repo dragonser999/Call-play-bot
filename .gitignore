@@ -1,0 +1,5 @@
+node_modules
+auth
+voip_auth
+*.log
+.env
