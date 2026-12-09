@@ -2,16 +2,57 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { VoipClient } from "baileys-caller";
+import { DATA } from "./link.js";
 
-const voip = new VoipClient({ authDir: "./voip_auth" });
-let voipReady = false;
-const busy = new Set();
+const HELP_ON_ANY_MESSAGE = true; // reply with usage help to any private text message
+const MAX_SONG_SECONDS = 600;     // cut songs longer than 10 minutes
+const RING_TIMEOUT_MS = 45000;    // hang up if the user does not answer
+const HELP_COOLDOWN_MS = 60000;
 
-export async function initVoip() {
-  if (voipReady) return;
-  await voip.connect(); // first run prints a QR code, scan via Linked Devices
-  voipReady = true;
-  console.log("VoIP client connected");
+const voip = new VoipClient({ authDir: path.join(DATA, "voip_auth") });
+let voipConnected = false;
+let voipConnecting = null;
+
+export function connectVoip() {
+  if (voipConnected) return Promise.resolve();
+  if (!voipConnecting) {
+    voipConnecting = voip
+      .connect()
+      .then(() => {
+        voipConnected = true;
+        console.log("VoIP client connected");
+      })
+      .finally(() => {
+        voipConnecting = null;
+      });
+  }
+  return voipConnecting;
+}
+
+// Only one call at a time (one VoIP client)
+let currentCall = null; // { endsAt: number }
+const helpSeen = new Map();
+
+function getText(m) {
+  const msg = m.message || {};
+  return (
+    msg.conversation ||
+    msg.extendedTextMessage?.text ||
+    msg.imageMessage?.caption ||
+    msg.videoMessage?.caption ||
+    ""
+  );
+}
+
+function getNumber(m) {
+  const jid = m.key.remoteJid || "";
+  const alt = m.key.remoteJidAlt || "";
+  const pn = jid.endsWith("@s.whatsapp.net")
+    ? jid
+    : alt.endsWith("@s.whatsapp.net")
+    ? alt
+    : null;
+  return pn ? pn.split("@")[0].split(":")[0] : null;
 }
 
 async function searchSong(query) {
@@ -46,60 +87,130 @@ async function downloadToTemp(url) {
   const res = await fetch(url);
   if (!res.ok) throw new Error("Download failed: " + res.status);
   const buf = Buffer.from(await res.arrayBuffer());
-  const file = path.join(os.tmpdir(), `song_${Date.now()}.mp3`);
+  const file = path.join(os.tmpdir(), `song_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
   fs.writeFileSync(file, buf);
   return file;
 }
 
-export async function handlePlay(sock, m, query) {
-  const jid = m.key.remoteJid;
-  const sender = (m.key.participant || m.key.remoteJid).split("@")[0];
+const HELP_TEXT =
+  "Hi! I can call you on WhatsApp and play any song.\n\n" +
+  "1. Type *.play* and then the song name\n" +
+  "2. Send it here\n\n" +
+  "Example: .play Varnajaalam\n\n" +
+  "Then answer my call and enjoy the song.";
 
-  if (jid.endsWith("@g.us")) {
-    return sock.sendMessage(jid, { text: "Use this command in private chat." }, { quoted: m });
+export async function handleMessage(sock, m) {
+  const jid = m.key.remoteJid || "";
+  if (!jid || jid === "status@broadcast" || jid.endsWith("@g.us") || jid.endsWith("@newsletter")) return;
+
+  const text = getText(m).trim();
+  if (!text) return;
+
+  const lower = text.toLowerCase();
+  const isPlay = lower === ".play" || lower.startsWith(".play ");
+
+  // Any other message gets the usage help
+  if (!isPlay) {
+    if (!HELP_ON_ANY_MESSAGE) return;
+    const last = helpSeen.get(jid) || 0;
+    if (Date.now() - last < HELP_COOLDOWN_MS) return;
+    helpSeen.set(jid, Date.now());
+    await sock.sendMessage(jid, { text: HELP_TEXT }, { quoted: m });
+    return;
   }
+
+  const query = text.slice(5).trim();
+
   if (!query) {
-    return sock.sendMessage(jid, { text: "Usage: .play <song name>" }, { quoted: m });
-  }
-  if (busy.has(sender)) {
-    return sock.sendMessage(jid, { text: "A call is already in progress." }, { quoted: m });
+    await sock.sendMessage(
+      jid,
+      { text: "Please type the song name after *.play* and send it here.\n\nExample: .play Varnajaalam" },
+      { quoted: m }
+    );
+    return;
   }
 
-  busy.add(sender);
+  // Another user is already on a call
+  if (currentCall) {
+    const secs = Math.max(0, Math.ceil((currentCall.endsAt - Date.now()) / 1000));
+    const mins = Math.max(1, Math.ceil(secs / 60));
+    await sock.sendMessage(
+      jid,
+      { text: `Another user is on a call right now. Please wait about ${mins} minute(s) and try again.` },
+      { quoted: m }
+    );
+    return;
+  }
+
+  const number = getNumber(m);
+  if (!number) {
+    await sock.sendMessage(jid, { text: "Sorry, I could not find your phone number to call you." }, { quoted: m });
+    return;
+  }
+
+  // Lock immediately (before any await) so two users cannot start together
+  currentCall = { endsAt: Date.now() + 120000 };
   let file = null;
+  let ringTimer = null;
+  let endTimer = null;
+  let hardTimer = null;
 
   try {
-    await initVoip();
-    await sock.sendMessage(jid, { text: "Searching..." }, { quoted: m });
+    await connectVoip();
+    await sock.sendMessage(jid, { text: "Searching your song..." }, { quoted: m });
 
     const song = await searchSong(query);
     if (!song) {
-      return sock.sendMessage(jid, { text: "Song not found." }, { quoted: m });
+      await sock.sendMessage(jid, { text: "Song not found. Try a different name." }, { quoted: m });
+      return;
     }
 
+    const playSeconds = Math.min(song.duration > 0 ? song.duration : 300, MAX_SONG_SECONDS);
+    currentCall.endsAt = Date.now() + (playSeconds + 60) * 1000;
+
     file = await downloadToTemp(song.download);
-    await sock.sendMessage(jid, { text: `Calling you to play:\n${song.title}` }, { quoted: m });
+    await sock.sendMessage(jid, { text: `Calling you now to play:\n${song.title}\n\nPlease answer the call.` }, { quoted: m });
 
-    const call = await voip.call(sender, { audioSource: file });
+    const call = await voip.call(number, { audioSource: file });
+    let connected = false;
 
-    call.on("ringing", () => console.log("ringing", sender));
-    call.on("connected", () => console.log("connected", sender));
+    ringTimer = setTimeout(() => {
+      if (!connected) {
+        try { call.end(); } catch {}
+      }
+    }, RING_TIMEOUT_MS);
+
+    call.on("ringing", () => console.log("ringing", number));
+    call.on("connected", () => {
+      connected = true;
+      clearTimeout(ringTimer);
+      currentCall.endsAt = Date.now() + (playSeconds + 3) * 1000;
+      endTimer = setTimeout(() => {
+        try { call.end(); } catch {}
+      }, (playSeconds + 3) * 1000);
+      console.log("connected", number);
+    });
     call.on("error", (e) => console.log("call error:", e.message));
 
-    // Safety: hang up after song duration + 5 seconds
-    const limit = (song.duration > 0 ? song.duration : 300) + 5;
-    const timer = setTimeout(() => {
-      try { call.end(); } catch {}
-    }, limit * 1000);
+    const hardLimit = new Promise((resolve) => {
+      hardTimer = setTimeout(() => resolve("timeout"), (playSeconds + 90) * 1000);
+    });
 
-    const reason = await call.waitForEnd();
-    clearTimeout(timer);
+    const reason = await Promise.race([call.waitForEnd(), hardLimit]);
+    try { call.end(); } catch {}
     console.log("call ended:", reason);
+
+    if (!connected) {
+      await sock.sendMessage(jid, { text: "The call was not answered. Send .play again to retry." });
+    }
   } catch (e) {
     console.log("play error:", e);
-    await sock.sendMessage(jid, { text: "Error: " + e.message }, { quoted: m });
+    await sock.sendMessage(jid, { text: "Something went wrong: " + e.message }, { quoted: m }).catch(() => {});
   } finally {
-    busy.delete(sender);
+    clearTimeout(ringTimer);
+    clearTimeout(endTimer);
+    clearTimeout(hardTimer);
+    currentCall = null;
     if (file) fs.unlink(file, () => {});
   }
 }
