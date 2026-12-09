@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp Call Bot</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, system-ui, Arial, sans-serif; }
+  body {
+    min-height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+    background: linear-gradient(135deg, #7f00ff, #e100ff 40%, #ff6a00 100%);
+    background-size: 300% 300%;
+    animation: bg 10s ease infinite;
+    padding: 18px;
+  }
+  @keyframes bg { 0%{background-position:0% 50%} 50%{background-position:100% 50%} 100%{background-position:0% 50%} }
+  .card {
+    width: 100%; max-width: 380px;
+    background: rgba(255,255,255,0.16);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255,255,255,0.35);
+    border-radius: 24px; padding: 26px 20px; color: #fff; text-align: center;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.25);
+  }
+  .badge { display: inline-block; background: rgba(0,0,0,0.3); padding: 5px 14px; border-radius: 20px; font-size: 12px; letter-spacing: 1px; margin-bottom: 12px; }
+  h1 { font-size: 24px; margin-bottom: 6px; }
+  .sub { font-size: 13px; opacity: 0.9; margin-bottom: 18px; line-height: 1.4; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .tab { flex: 1; padding: 11px; border: none; border-radius: 14px; font-size: 15px; font-weight: 600; color: #fff; background: rgba(0,0,0,0.25); cursor: pointer; }
+  .tab.active { background: #fff; color: #7f00ff; }
+  .qrbox { background: #fff; border-radius: 18px; padding: 12px; display: inline-block; min-width: 200px; min-height: 200px; }
+  .qrbox img { width: 100%; max-width: 260px; display: block; }
+  .wait { color: #555; padding: 80px 0; font-size: 14px; }
+  input { width: 100%; padding: 14px; border-radius: 14px; border: none; font-size: 16px; text-align: center; margin-bottom: 12px; outline: none; }
+  .go { width: 100%; padding: 14px; border: none; border-radius: 14px; font-size: 16px; font-weight: 700; color: #fff; background: linear-gradient(90deg, #00c853, #00e5ff); cursor: pointer; }
+  .code { margin-top: 16px; font-size: 32px; font-weight: 800; letter-spacing: 3px; background: rgba(0,0,0,0.3); border-radius: 14px; padding: 14px 6px; }
+  .err { margin-top: 10px; color: #ffe0e0; font-size: 13px; min-height: 16px; }
+  .steps { font-size: 12px; opacity: 0.9; margin-top: 14px; line-height: 1.5; }
+  .hidden { display: none !important; }
+
+  body.running { background: #000; animation: none; }
+  #running { color: #fff; font-size: 28px; font-weight: 700; letter-spacing: 3px; text-align: center; }
+</style>
+</head>
+<body>
+
+<div id="setup" class="card">
+  <div class="badge" id="badge">STEP 1 OF 2</div>
+  <h1 id="title">Link the Bot</h1>
+  <p class="sub" id="sub">Scan the QR code or use a pair code to connect the bot number.</p>
+
+  <div class="tabs">
+    <button class="tab active" id="tabQr">QR Code</button>
+    <button class="tab" id="tabPair">Pair Code</button>
+  </div>
+
+  <div id="paneQr">
+    <div class="qrbox">
+      <img id="qrImg" class="hidden" alt="QR code">
+      <div id="qrWait" class="wait">Generating QR...</div>
+    </div>
+    <p class="steps">WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; scan this QR</p>
+  </div>
+
+  <div id="panePair" class="hidden">
+    <input id="num" type="tel" inputmode="numeric" placeholder="Number with country code, e.g. 919876543210">
+    <button class="go" id="pairBtn">Get Pair Code</button>
+    <div class="code hidden" id="codeOut"></div>
+    <div class="err" id="err"></div>
+    <p class="steps">WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; Link with phone number instead &rarr; enter the code</p>
+  </div>
+</div>
+
+<div id="running" class="hidden">BOT RUNNING</div>
+
+<script>
+  var stage = "bot";
+  var $ = function (id) { return document.getElementById(id); };
+
+  function showTab(name) {
+    $("paneQr").classList.toggle("hidden", name !== "qr");
+    $("panePair").classList.toggle("hidden", name !== "pair");
+    $("tabQr").classList.toggle("active", name === "qr");
+    $("tabPair").classList.toggle("active", name === "pair");
+  }
+  $("tabQr").onclick = function () { showTab("qr"); };
+  $("tabPair").onclick = function () { showTab("pair"); };
+
+  $("pairBtn").onclick = function () {
+    $("err").textContent = "";
+    var btn = $("pairBtn");
+    btn.disabled = true;
+    btn.textContent = "Please wait...";
+    fetch("/api/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: stage, number: $("num").value })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.error) { $("err").textContent = d.error; return; }
+        $("codeOut").textContent = d.code;
+        $("codeOut").classList.remove("hidden");
+      })
+      .catch(function () { $("err").textContent = "Network error. Try again."; })
+      .then(function () { btn.disabled = false; btn.textContent = "Get Pair Code"; });
+  };
+
+  function render(d) {
+    stage = d.stage;
+
+    if (d.stage === "running") {
+      document.body.classList.add("running");
+      $("setup").classList.add("hidden");
+      $("running").classList.remove("hidden");
+      return;
+    }
+
+    document.body.classList.remove("running");
+    $("running").classList.add("hidden");
+    $("setup").classList.remove("hidden");
+
+    if (d.stage === "bot") {
+      $("badge").textContent = "STEP 1 OF 2";
+      $("title").textContent = "Link the Bot";
+      $("sub").textContent = "Scan the QR code or use a pair code to connect the bot number.";
+    } else {
+      $("badge").textContent = "STEP 2 OF 2";
+      $("title").textContent = "Link the Caller";
+      $("sub").textContent = "Link the number once more. This second linked device places the voice calls.";
+    }
+
+    if (d.qr) {
+      $("qrImg").src = d.qr;
+      $("qrImg").classList.remove("hidden");
+      $("qrWait").classList.add("hidden");
+    } else {
+      $("qrImg").classList.add("hidden");
+      $("qrWait").classList.remove("hidden");
+    }
+  }
+
+  function poll() {
+    fetch("/api/status")
+      .then(function (r) { return r.json(); })
+      .then(render)
+      .catch(function () {});
+  }
+  poll();
+  setInterval(poll, 2000);
+</script>
+</body>
+</html>
