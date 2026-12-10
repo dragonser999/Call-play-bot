@@ -46,36 +46,37 @@
 <body>
 
 <div id="setup" class="card">
-  <div class="badge" id="badge">STEP 1 OF 2</div>
+  <div class="badge">ONE DEVICE SETUP</div>
   <h1 id="title">Link the Bot</h1>
   <p class="sub" id="sub">Scan the QR code or use a pair code to connect the bot number.</p>
 
-  <div class="tabs">
-    <button class="tab active" id="tabQr">QR Code</button>
-    <button class="tab" id="tabPair">Pair Code</button>
-  </div>
-
-  <div id="paneQr">
-    <div class="qrbox">
-      <img id="qrImg" class="hidden" alt="QR code">
-      <div id="qrWait" class="wait">Generating QR...</div>
+  <div id="linkArea">
+    <div class="tabs">
+      <button class="tab active" id="tabQr">QR Code</button>
+      <button class="tab" id="tabPair">Pair Code</button>
     </div>
-    <p class="steps">WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; scan this QR</p>
-  </div>
 
-  <div id="panePair" class="hidden">
-    <input id="num" type="tel" inputmode="numeric" placeholder="Number with country code, e.g. 919876543210">
-    <button class="go" id="pairBtn">Get Pair Code</button>
-    <div class="code hidden" id="codeOut"></div>
-    <div class="err" id="err"></div>
-    <p class="steps">WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; Link with phone number instead &rarr; enter the code</p>
+    <div id="paneQr">
+      <div class="qrbox">
+        <img id="qrImg" class="hidden" alt="QR code">
+        <div id="qrWait" class="wait">Generating QR...</div>
+      </div>
+      <p class="steps">WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; scan this QR</p>
+    </div>
+
+    <div id="panePair" class="hidden">
+      <input id="num" type="tel" inputmode="numeric" placeholder="Number with country code, e.g. 919876543210">
+      <button class="go" id="pairBtn">Get Pair Code</button>
+      <div class="code hidden" id="codeOut"></div>
+      <div class="err" id="err"></div>
+      <p class="steps">WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; Link with phone number instead &rarr; enter the code</p>
+    </div>
   </div>
 </div>
 
 <div id="running" class="hidden">BOT RUNNING</div>
 
 <script>
-  var stage = "bot";
   var $ = function (id) { return document.getElementById(id); };
 
   function showTab(name) {
@@ -95,7 +96,7 @@
     fetch("/api/pair", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target: stage, number: $("num").value })
+      body: JSON.stringify({ number: $("num").value })
     })
       .then(function (r) { return r.json(); })
       .then(function (d) {
@@ -108,8 +109,6 @@
   };
 
   function render(d) {
-    stage = d.stage;
-
     if (d.stage === "running") {
       document.body.classList.add("running");
       $("setup").classList.add("hidden");
@@ -121,15 +120,16 @@
     $("running").classList.add("hidden");
     $("setup").classList.remove("hidden");
 
-    if (d.stage === "bot") {
-      $("badge").textContent = "STEP 1 OF 2";
-      $("title").textContent = "Link the Bot";
-      $("sub").textContent = "Scan the QR code or use a pair code to connect the bot number.";
-    } else {
-      $("badge").textContent = "STEP 2 OF 2";
-      $("title").textContent = "Link the Caller";
-      $("sub").textContent = "Link the number once more. This second linked device places the voice calls.";
+    if (d.stage === "starting") {
+      $("title").textContent = "Starting...";
+      $("sub").textContent = "Linked successfully. The bot is starting, please wait a moment.";
+      $("linkArea").classList.add("hidden");
+      return;
     }
+
+    $("title").textContent = "Link the Bot";
+    $("sub").textContent = "Scan the QR code or use a pair code to connect the bot number.";
+    $("linkArea").classList.remove("hidden");
 
     if (d.qr) {
       $("qrImg").src = d.qr;
