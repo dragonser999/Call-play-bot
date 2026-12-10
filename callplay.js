@@ -2,26 +2,29 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { VoipClient } from "baileys-caller";
-import { DATA } from "./link.js";
+import { AUTH_DIR } from "./link.js";
 
 const HELP_ON_ANY_MESSAGE = true; // reply with usage help to any private text message
 const MAX_SONG_SECONDS = 600;     // cut songs longer than 10 minutes
 const RING_TIMEOUT_MS = 45000;    // hang up if the user does not answer
 const HELP_COOLDOWN_MS = 60000;
-const VOIP_CONNECT_TIMEOUT_MS = 40000;
+const VOIP_CONNECT_TIMEOUT_MS = 60000;
 
-const voip = new VoipClient({ authDir: path.join(DATA, "voip_auth") });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// One linked device does everything: VoipClient owns the only WhatsApp connection
+const voip = new VoipClient({ authDir: AUTH_DIR });
 let voipConnected = false;
 let voipConnecting = null;
-let callerLinked = false;
+let attachedSock = null;
+let warnedNoSock = false;
 
-export function markCallerLinked() {
-  callerLinked = true;
+export function isReady() {
+  return voipConnected && attachedSock !== null;
 }
 
-export function connectVoip() {
+function connectVoip() {
   if (voipConnected) return Promise.resolve();
-  if (!callerLinked) return Promise.reject(new Error("Caller device is not linked yet."));
 
   if (!voipConnecting) {
     voipConnecting = Promise.race([
@@ -41,7 +44,58 @@ export function connectVoip() {
   return voipConnecting;
 }
 
-// Only one call at a time (one VoIP client)
+// Finds the Baileys socket that VoipClient created internally
+function findSock() {
+  for (const key of Object.keys(voip)) {
+    const v = voip[key];
+    if (v && typeof v === "object" && v.ev && typeof v.sendMessage === "function") {
+      return v;
+    }
+  }
+  return null;
+}
+
+function checkAttach() {
+  if (!voipConnected) return;
+
+  const sock = findSock();
+  if (!sock) {
+    if (!warnedNoSock) {
+      warnedNoSock = true;
+      console.log("SOCKET NOT FOUND. VoipClient keys:", Object.keys(voip));
+    }
+    return;
+  }
+
+  // The socket can be replaced on reconnect, so re-attach when it changes
+  if (sock === attachedSock) return;
+  attachedSock = sock;
+  console.log("Message listener attached");
+
+  sock.ev.on("messages.upsert", ({ messages, type }) => {
+    if (type !== "notify") return;
+    for (const m of messages) {
+      if (!m.message || m.key.fromMe) continue;
+      // Not awaited on purpose, so other users still get the "please wait" reply during a call
+      handleMessage(sock, m).catch((e) => console.log("Handler error:", e));
+    }
+  });
+}
+
+export async function startVoip() {
+  while (!voipConnected) {
+    try {
+      await connectVoip();
+    } catch (e) {
+      console.log("VoIP connect failed, retrying in 15s:", e.message);
+      await sleep(15000);
+    }
+  }
+  checkAttach();
+  setInterval(checkAttach, 5000);
+}
+
+// Only one call at a time
 let currentCall = null; // { endsAt: number }
 const helpSeen = new Map();
 
@@ -114,7 +168,7 @@ const HELP_TEXT =
   "Example: .play Varnajaalam\n\n" +
   "Then answer my call and enjoy the song.";
 
-export async function handleMessage(sock, m) {
+async function handleMessage(sock, m) {
   const jid = m.key.remoteJid || "";
   if (!jid || jid === "status@broadcast" || jid.endsWith("@g.us") || jid.endsWith("@newsletter")) return;
 
@@ -140,16 +194,6 @@ export async function handleMessage(sock, m) {
     await sock.sendMessage(
       jid,
       { text: "Please type the song name after *.play* and send it here.\n\nExample: .play Varnajaalam" },
-      { quoted: m }
-    );
-    return;
-  }
-
-  // Step 2 (caller link) not finished on the setup page
-  if (!callerLinked) {
-    await sock.sendMessage(
-      jid,
-      { text: "The bot is not ready for calls yet. The owner needs to finish the caller setup first." },
       { quoted: m }
     );
     return;
@@ -183,8 +227,6 @@ export async function handleMessage(sock, m) {
   try {
     await sock.sendMessage(jid, { text: "Searching your song..." }, { quoted: m });
 
-    await connectVoip();
-
     const song = await searchSong(query);
     if (!song) {
       await sock.sendMessage(jid, { text: "Song not found. Try a different name." }, { quoted: m });
@@ -202,7 +244,12 @@ export async function handleMessage(sock, m) {
     );
 
     console.log("Placing call to:", number, "file:", file);
-    const call = await voip.call(number, { audioSource: file });
+
+    // durationMs is large on purpose: the library default is 2 minutes, which would cut the song
+    const call = await voip.call(number, {
+      audioSource: file,
+      durationMs: (playSeconds + 120) * 1000,
+    });
     console.log("voip.call returned, callId:", call.callId);
     let connected = false;
 
@@ -227,7 +274,7 @@ export async function handleMessage(sock, m) {
     call.on("error", (e) => console.log("EVENT error:", e && e.message ? e.message : e));
 
     const hardLimit = new Promise((resolve) => {
-      hardTimer = setTimeout(() => resolve("timeout"), (playSeconds + 90) * 1000);
+      hardTimer = setTimeout(() => resolve("timeout"), (playSeconds + 150) * 1000);
     });
 
     const reason = await Promise.race([call.waitForEnd(), hardLimit]);
