@@ -8,16 +8,28 @@ const HELP_ON_ANY_MESSAGE = true; // reply with usage help to any private text m
 const MAX_SONG_SECONDS = 600;     // cut songs longer than 10 minutes
 const RING_TIMEOUT_MS = 45000;    // hang up if the user does not answer
 const HELP_COOLDOWN_MS = 60000;
+const VOIP_CONNECT_TIMEOUT_MS = 40000;
 
 const voip = new VoipClient({ authDir: path.join(DATA, "voip_auth") });
 let voipConnected = false;
 let voipConnecting = null;
+let callerLinked = false;
+
+export function markCallerLinked() {
+  callerLinked = true;
+}
 
 export function connectVoip() {
   if (voipConnected) return Promise.resolve();
+  if (!callerLinked) return Promise.reject(new Error("Caller device is not linked yet."));
+
   if (!voipConnecting) {
-    voipConnecting = voip
-      .connect()
+    voipConnecting = Promise.race([
+      voip.connect(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("VoIP connect timed out")), VOIP_CONNECT_TIMEOUT_MS)
+      ),
+    ])
       .then(() => {
         voipConnected = true;
         console.log("VoIP client connected");
@@ -87,7 +99,10 @@ async function downloadToTemp(url) {
   const res = await fetch(url);
   if (!res.ok) throw new Error("Download failed: " + res.status);
   const buf = Buffer.from(await res.arrayBuffer());
-  const file = path.join(os.tmpdir(), `song_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
+  const file = path.join(
+    os.tmpdir(),
+    `song_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`
+  );
   fs.writeFileSync(file, buf);
   return file;
 }
@@ -130,6 +145,16 @@ export async function handleMessage(sock, m) {
     return;
   }
 
+  // Step 2 (caller link) not finished on the setup page
+  if (!callerLinked) {
+    await sock.sendMessage(
+      jid,
+      { text: "The bot is not ready for calls yet. The owner needs to finish the caller setup first." },
+      { quoted: m }
+    );
+    return;
+  }
+
   // Another user is already on a call
   if (currentCall) {
     const secs = Math.max(0, Math.ceil((currentCall.endsAt - Date.now()) / 1000));
@@ -156,8 +181,9 @@ export async function handleMessage(sock, m) {
   let hardTimer = null;
 
   try {
-    await connectVoip();
     await sock.sendMessage(jid, { text: "Searching your song..." }, { quoted: m });
+
+    await connectVoip();
 
     const song = await searchSong(query);
     if (!song) {
@@ -169,18 +195,25 @@ export async function handleMessage(sock, m) {
     currentCall.endsAt = Date.now() + (playSeconds + 60) * 1000;
 
     file = await downloadToTemp(song.download);
-    await sock.sendMessage(jid, { text: `Calling you now to play:\n${song.title}\n\nPlease answer the call.` }, { quoted: m });
+    await sock.sendMessage(
+      jid,
+      { text: `Calling you now to play:\n${song.title}\n\nPlease answer the call.` },
+      { quoted: m }
+    );
 
+    console.log("Placing call to:", number, "file:", file);
     const call = await voip.call(number, { audioSource: file });
+    console.log("voip.call returned, callId:", call.callId);
     let connected = false;
 
     ringTimer = setTimeout(() => {
       if (!connected) {
+        console.log("Ring timeout, ending call");
         try { call.end(); } catch {}
       }
     }, RING_TIMEOUT_MS);
 
-    call.on("ringing", () => console.log("ringing", number));
+    call.on("ringing", () => console.log("EVENT ringing", number));
     call.on("connected", () => {
       connected = true;
       clearTimeout(ringTimer);
@@ -188,9 +221,10 @@ export async function handleMessage(sock, m) {
       endTimer = setTimeout(() => {
         try { call.end(); } catch {}
       }, (playSeconds + 3) * 1000);
-      console.log("connected", number);
+      console.log("EVENT connected", number);
     });
-    call.on("error", (e) => console.log("call error:", e.message));
+    call.on("ended", (r) => console.log("EVENT ended:", r));
+    call.on("error", (e) => console.log("EVENT error:", e && e.message ? e.message : e));
 
     const hardLimit = new Promise((resolve) => {
       hardTimer = setTimeout(() => resolve("timeout"), (playSeconds + 90) * 1000);
@@ -205,7 +239,9 @@ export async function handleMessage(sock, m) {
     }
   } catch (e) {
     console.log("play error:", e);
-    await sock.sendMessage(jid, { text: "Something went wrong: " + e.message }, { quoted: m }).catch(() => {});
+    await sock
+      .sendMessage(jid, { text: "Something went wrong: " + e.message }, { quoted: m })
+      .catch(() => {});
   } finally {
     clearTimeout(ringTimer);
     clearTimeout(endTimer);
