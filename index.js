@@ -1,44 +1,23 @@
 import express from "express";
 import path from "path";
 import { fileURLToPath } from "url";
-import { createLinker, DATA } from "./link.js";
-import { handleMessage, connectVoip } from "./callplay.js";
+import { createLinker, AUTH_DIR } from "./link.js";
+import { startVoip, isReady } from "./callplay.js";
+
+process.on("unhandledRejection", (e) => console.log("UNHANDLED REJECTION:", e));
+process.on("uncaughtException", (e) => console.log("UNCAUGHT EXCEPTION:", e));
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// Step 1: the bot itself (keeps its socket and handles messages)
-let callerStarted = false;
-
-const caller = createLinker({
-  dir: path.join(DATA, "voip_auth"),
-  keepAlive: false,
+// Link once (QR or pair code). After that, VoipClient runs the bot and the calls on the same device.
+const linker = createLinker({
+  dir: AUTH_DIR,
   onLinked: () => {
-    connectVoip().catch((e) => console.log("VoIP connect error:", e.message));
+    startVoip().catch((e) => console.log("startVoip error:", e.message));
   },
 });
 
-const bot = createLinker({
-  dir: path.join(DATA, "auth"),
-  keepAlive: true,
-  onSocket: (sock) => {
-    sock.ev.on("messages.upsert", ({ messages, type }) => {
-      if (type !== "notify") return;
-      for (const m of messages) {
-        if (!m.message || m.key.fromMe) continue;
-        // Not awaited on purpose, so other users still get the "please wait" reply during a call
-        handleMessage(sock, m).catch((e) => console.log("Handler error:", e));
-      }
-    });
-
-    // Step 2 starts after the bot is connected
-    if (!callerStarted) {
-      callerStarted = true;
-      caller.start().catch((e) => console.log("Caller start error:", e.message));
-    }
-  },
-});
-
-bot.start().catch((e) => console.log("Bot start error:", e.message));
+linker.start().catch((e) => console.log("Link start error:", e.message));
 
 // Web server
 const app = express();
@@ -50,25 +29,21 @@ app.get("/", (req, res) => {
 
 app.get("/api/status", (req, res) => {
   let stage = "running";
-  if (!bot.info.linked) stage = "bot";
-  else if (!caller.info.linked) stage = "caller";
-
-  const target = stage === "bot" ? bot.info : stage === "caller" ? caller.info : null;
+  if (!linker.info.linked) stage = "bot";
+  else if (!isReady()) stage = "starting";
 
   res.json({
     stage,
-    qr: target ? target.qr : null,
-    code: target ? target.code : null,
+    qr: stage === "bot" ? linker.info.qr : null,
+    code: stage === "bot" ? linker.info.code : null,
   });
 });
 
 app.post("/api/pair", async (req, res) => {
   try {
-    const target = req.body?.target;
     const number = String(req.body?.number || "").replace(/[^0-9]/g, "");
     if (number.length < 8) return res.status(400).json({ error: "Enter a valid number with country code." });
 
-    const linker = target === "caller" ? caller : bot;
     const code = await linker.requestCode(number);
     res.json({ code });
   } catch (e) {
