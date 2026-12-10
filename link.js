@@ -1,4 +1,5 @@
 import fs from "fs";
+import path from "path";
 import QRCode from "qrcode";
 import pino from "pino";
 import makeWASocket, {
@@ -9,28 +10,38 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 
 export const DATA = process.env.DATA_DIR || ".";
+export const AUTH_DIR = path.join(DATA, "auth");
 const logger = pino({ level: "silent" });
 
-export function createLinker({ dir, keepAlive, onSocket, onLinked }) {
-  const info = { linked: false, connected: false, qr: null, code: null };
+// Pairs the number once (QR or pair code), then releases the session
+// so that VoipClient can use the same auth folder.
+export function createLinker({ dir, onLinked }) {
+  const info = { linked: false, qr: null, code: null };
   let sock = null;
   let ready = false;
   let done = false;
+  let fired = false;
+
+  function fireLinked() {
+    if (fired) return;
+    fired = true;
+    done = true;
+    info.linked = true;
+    info.qr = null;
+    info.code = null;
+    onLinked?.();
+  }
 
   async function start() {
     if (done) return;
 
     const { state, saveCreds } = await useMultiFileAuthState(dir);
 
-    // The caller session only needs to be linked once, then VoipClient reuses the folder
-    if (!keepAlive && state.creds.registered) {
-      info.linked = true;
-      done = true;
-      onLinked?.();
+    // Already paired (saved session, or just paired and restarted)
+    if (state.creds.registered) {
+      fireLinked();
       return;
     }
-
-    if (state.creds.registered) info.linked = true;
 
     let version;
     try {
@@ -57,37 +68,26 @@ export function createLinker({ dir, keepAlive, onSocket, onLinked }) {
       }
 
       if (connection === "open") {
-        info.connected = true;
-        info.linked = true;
-        info.qr = null;
-        info.code = null;
-        console.log("Connected:", dir);
-
-        if (keepAlive) {
-          onSocket?.(sock);
-        } else {
-          // Give creds time to save, then release the session for VoipClient
-          setTimeout(() => {
-            done = true;
-            try { sock.end(undefined); } catch {}
-            onLinked?.();
-          }, 4000);
-        }
+        console.log("Paired successfully");
+        const s = sock;
+        setTimeout(() => {
+          if (fired) return;
+          done = true;
+          try { s.end(undefined); } catch {}
+          fireLinked();
+        }, 4000);
       }
 
       if (connection === "close") {
-        info.connected = false;
         ready = false;
         if (done) return;
 
         const code = lastDisconnect?.error?.output?.statusCode;
         if (code === DisconnectReason.loggedOut) {
-          info.linked = false;
           info.qr = null;
           fs.rmSync(dir, { recursive: true, force: true });
-          console.log("Logged out, auth cleared:", dir);
         }
-        setTimeout(() => start().catch((e) => console.log("Restart error:", e.message)), 2000);
+        setTimeout(() => start().catch((e) => console.log("Link restart error:", e.message)), 2000);
       }
     });
   }
