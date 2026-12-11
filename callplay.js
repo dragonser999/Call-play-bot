@@ -1,5 +1,6 @@
 import fs from "fs";
 import os from "os";
+import { execFile } from "child_process";
 import path from "path";
 import { VoipClient } from "baileys-caller";
 import { AUTH_DIR } from "./link.js";
@@ -8,6 +9,7 @@ const HELP_ON_ANY_MESSAGE = true; // reply with usage help to any private text m
 const MAX_SONG_SECONDS = 600;     // cut songs longer than 10 minutes
 const RING_TIMEOUT_MS = 45000;    // hang up if the user does not answer
 const HELP_COOLDOWN_MS = 60000;
+const END_DELAY_MS = 1500;        // hang up this long after the song ends
 const VOIP_CONNECT_TIMEOUT_MS = 60000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -161,6 +163,20 @@ async function downloadToTemp(url) {
   return file;
 }
 
+// Real length of the downloaded file in seconds (0 if ffprobe fails)
+function getDuration(file) {
+  return new Promise((resolve) => {
+    execFile(
+      "ffprobe",
+      ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", file],
+      (err, out) => {
+        const d = parseFloat(out);
+        resolve(err || !isFinite(d) ? 0 : d);
+      }
+    );
+  });
+}
+
 const HELP_TEXT =
   "Hi! I can call you on WhatsApp and play any song.\n\n" +
   "1. Type *.play* and then the song name\n" +
@@ -233,10 +249,15 @@ async function handleMessage(sock, m) {
       return;
     }
 
-    const playSeconds = Math.min(song.duration > 0 ? song.duration : 300, MAX_SONG_SECONDS);
+    let playSeconds = Math.min(song.duration > 0 ? song.duration : 300, MAX_SONG_SECONDS);
     currentCall.endsAt = Date.now() + (playSeconds + 60) * 1000;
 
     file = await downloadToTemp(song.download);
+
+    // Use the real file length so the call ends right when the song ends
+    const realSeconds = await getDuration(file);
+    if (realSeconds > 0) playSeconds = Math.min(realSeconds, MAX_SONG_SECONDS);
+    console.log("Song length (s):", playSeconds);
     await sock.sendMessage(
       jid,
       { text: `Calling you now to play:\n${song.title}\n\nPlease answer the call.` },
@@ -248,7 +269,7 @@ async function handleMessage(sock, m) {
     // durationMs is large on purpose: the library default is 2 minutes, which would cut the song
     const call = await voip.call(number, {
       audioSource: file,
-      durationMs: (playSeconds + 120) * 1000,
+      durationMs: Math.round(playSeconds * 1000) + 120000,
     });
     console.log("voip.call returned, callId:", call.callId);
     let connected = false;
@@ -264,17 +285,18 @@ async function handleMessage(sock, m) {
     call.on("connected", () => {
       connected = true;
       clearTimeout(ringTimer);
-      currentCall.endsAt = Date.now() + (playSeconds + 3) * 1000;
+      currentCall.endsAt = Date.now() + Math.round(playSeconds * 1000) + END_DELAY_MS;
       endTimer = setTimeout(() => {
+        console.log("Song finished, ending call");
         try { call.end(); } catch {}
-      }, (playSeconds + 3) * 1000);
+      }, Math.round(playSeconds * 1000) + END_DELAY_MS);
       console.log("EVENT connected", number);
     });
     call.on("ended", (r) => console.log("EVENT ended:", r));
     call.on("error", (e) => console.log("EVENT error:", e && e.message ? e.message : e));
 
     const hardLimit = new Promise((resolve) => {
-      hardTimer = setTimeout(() => resolve("timeout"), (playSeconds + 150) * 1000);
+      hardTimer = setTimeout(() => resolve("timeout"), Math.round(playSeconds * 1000) + 150000);
     });
 
     const reason = await Promise.race([call.waitForEnd(), hardLimit]);
