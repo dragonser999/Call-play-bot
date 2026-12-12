@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^7.0.0-rc11",
-    "baileys-caller": "git+https://github.com/SheIITear/baileys-caller.git",
+    "baileys-caller": "git+https://github.com/dragonser999/baileys-caller.git",
     "express": "^4.19.2",
     "pino": "^9.5.0",
     "qrcode": "^1.5.4"
