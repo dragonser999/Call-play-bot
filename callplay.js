@@ -5,7 +5,7 @@ import path from "path";
 import { VoipClient } from "baileys-caller";
 import { AUTH_DIR, DATA } from "./link.js";
 
-const HELP_ON_ANY_MESSAGE = true; // reply with usage help to any private text message
+const HELP_ON_ANY_MESSAGE = true; // send the usage help ONCE, on a person's first message (only when REQUIRE_SAVE_CONTACT is off)
 const MAX_SONG_SECONDS = 600;     // cut songs longer than 10 minutes
 const RING_TIMEOUT_MS = 45000;    // hang up if the user does not answer
 const HELP_COOLDOWN_MS = 60000;
@@ -13,6 +13,7 @@ const END_DELAY_MS = 1500;        // hang up this long after the song ends
 const ENABLE_GROUP_CALLS = true;  // .play inside a group starts a group voice call
 const GROUP_ADMIN_ONLY = true;    // only group admins can start a group call
 const GROUP_RING_TIMEOUT_MS = 90000;
+const GROUP_MAX_MEMBERS = 31;     // WhatsApp group calls allow 32 people including the bot
 const VOIP_CONNECT_TIMEOUT_MS = 60000;
 
 // Private users must save the bot number first (they confirm by sending "done")
@@ -24,6 +25,7 @@ const VERIFIED_FILE = path.join(DATA, "verified-users.json");
 const AUTO_SAVE_CONTACTS = true;
 const CONTACT_NAME_PREFIX = "Song Call Bot"; // saved as "Song Call Bot +919876543210"
 const SAVED_FILE = path.join(DATA, "saved-contacts.json");
+const WELCOMED_FILE = path.join(DATA, "welcomed-users.json");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -111,8 +113,7 @@ export async function startVoip() {
 }
 
 // Only one call at a time
-let currentCall = null; // { endsAt: number }
-const helpSeen = new Map();
+let currentCall = null; // { endsAt, starterIds, call, cancelRequested }
 
 // Users who confirmed that they saved the bot number (kept across restarts)
 const verified = new Set();
@@ -135,6 +136,22 @@ let warnedNoContactApi = false;
 try {
   for (const j of JSON.parse(fs.readFileSync(SAVED_FILE, "utf8"))) savedContacts.add(j);
 } catch {}
+
+// People who already got the one-time welcome message (kept across restarts).
+// Everyone the bot has already saved has messaged before, so they count as welcomed.
+const welcomed = new Set(savedContacts);
+try {
+  for (const j of JSON.parse(fs.readFileSync(WELCOMED_FILE, "utf8"))) welcomed.add(j);
+} catch {}
+
+function markWelcomed(jid) {
+  welcomed.add(jid);
+  try {
+    fs.writeFileSync(WELCOMED_FILE, JSON.stringify([...welcomed]));
+  } catch (e) {
+    console.log("Could not save welcomed users:", e.message);
+  }
+}
 
 async function saveSenderContact(sock, m) {
   const jid = m.key.remoteJid || "";
@@ -170,6 +187,14 @@ async function saveSenderContact(sock, m) {
   }
 }
 
+// Ids that identify the person who sent a message (phone number and LID forms)
+function senderIds(m) {
+  const base = (x) => String(x || "").split("@")[0].split(":")[0];
+  return [m.key.participant, m.key.participantAlt, m.key.remoteJid, m.key.remoteJidAlt]
+    .filter((x) => x && !String(x).endsWith("@g.us"))
+    .map(base);
+}
+
 function getText(m) {
   const msg = m.message || {};
   return (
@@ -192,44 +217,120 @@ function getNumber(m) {
   return pn ? pn.split("@")[0].split(":")[0] : null;
 }
 
-async function searchSong(query) {
-  const urls = [
-    `https://zellrayy.com/download/ytplaymusic?q=${encodeURIComponent(query)}`,
-    `https://api.nexray.eu.cc/downloader/ytplay?q=${encodeURIComponent(query)}`,
-  ];
+// Each song API returns a different JSON shape, so every one has its own parser.
+// APIs are tried in this order until one gives a working audio file.
+const API_TIMEOUT_MS = 25000;
+const DOWNLOAD_TIMEOUT_MS = 90000;
 
-  for (const url of urls) {
-    try {
-      const res = await fetch(url);
-      const data = await res.json();
-      if (!data.status || !data.result) continue;
+const toNum = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
 
-      const r = data.result;
-      const download = r.download || r.download_url;
-      if (!download) continue;
-
-      return {
-        title: r.title,
-        duration: Number(r.duration || r.seconds || 0),
-        download,
-      };
-    } catch (e) {
-      console.log("API failed:", url, e.message);
-    }
-  }
-  return null;
-}
+const SONG_APIS = [
+  {
+    name: "zellrayy",
+    url: (q) => `https://zellrayy.com/download/ytplaymusic?q=${q}`,
+    parse: (d) =>
+      d?.status && d.result
+        ? {
+            title: d.result.title,
+            duration: toNum(d.result.duration),
+            downloads: [d.result.download, d.result.stream].filter(Boolean),
+          }
+        : null,
+  },
+  {
+    name: "zellrayy-v2",
+    url: (q) => `https://zellrayy.com/download/ytplaymusic/v2?q=${q}`,
+    parse: (d) =>
+      d?.status && d.result
+        ? {
+            title: d.result.title,
+            duration: toNum(d.result.duration),
+            downloads: [d.result.download, d.result.stream].filter(Boolean),
+          }
+        : null,
+  },
+  {
+    name: "nexadev",
+    url: (q) => `https://api.nexadev.my.id/api/ytplay?q=${q}`,
+    parse: (d) =>
+      d?.status && d.data?.url
+        ? {
+            title: d.title,
+            duration: toNum(d.duration_seconds),
+            downloads: [d.data.url],
+          }
+        : null,
+  },
+  {
+    name: "nexray",
+    url: (q) => `https://api.nexray.eu.cc/downloader/ytplay?q=${q}`,
+    parse: (d) =>
+      d?.status && d.result?.download_url
+        ? {
+            title: d.result.title,
+            duration: toNum(d.result.seconds),
+            downloads: [d.result.download_url],
+          }
+        : null,
+  },
+];
 
 async function downloadToTemp(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error("Download failed: " + res.status);
+  const res = await fetch(url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+
+  const type = String(res.headers.get("content-type") || "");
+  if (/text\/html|application\/json/i.test(type)) throw new Error("not audio (" + type + ")");
+
   const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 50000) throw new Error("file too small (" + buf.length + " bytes)");
+
   const file = path.join(
     os.tmpdir(),
     `song_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`
   );
   fs.writeFileSync(file, buf);
   return file;
+}
+
+// Searches the APIs one by one and downloads the audio. Returns { title, duration, file } or null.
+async function fetchSong(query) {
+  const q = encodeURIComponent(query);
+
+  for (const api of SONG_APIS) {
+    try {
+      const res = await fetch(api.url(q), { signal: AbortSignal.timeout(API_TIMEOUT_MS) });
+      if (!res.ok) {
+        console.log(`[${api.name}] search HTTP ${res.status}`);
+        continue;
+      }
+
+      const info = api.parse(await res.json());
+      if (!info || !info.downloads.length) {
+        console.log(`[${api.name}] no result`);
+        continue;
+      }
+
+      for (const url of info.downloads) {
+        try {
+          const file = await downloadToTemp(url);
+          console.log(`[${api.name}] audio downloaded`);
+          return { title: info.title || query, duration: info.duration, file };
+        } catch (e) {
+          console.log(`[${api.name}] download failed:`, e.message);
+        }
+      }
+    } catch (e) {
+      console.log(`[${api.name}] failed:`, e.message);
+    }
+  }
+  return null;
 }
 
 // Real length of the downloaded file in seconds (0 if ffprobe fails)
@@ -268,7 +369,8 @@ async function isGroupAdmin(sock, groupJid, m) {
   }
 }
 
-// Group members to call: everyone except the bot itself
+// Group members to call: everyone except the bot itself.
+// LID ids are preferred because WhatsApp rejects key requests for phone-number ids ("bad-request").
 async function getGroupTargets(sock, groupJid) {
   const meta = await sock.groupMetadata(groupJid);
   const base = (x) => String(x || "").split("@")[0].split(":")[0];
@@ -276,10 +378,15 @@ async function getGroupTargets(sock, groupJid) {
 
   const targets = [];
   for (const p of meta.participants || []) {
-    const raw = p.phoneNumber ?? p.jid ?? p.id ?? "";
-    const ids = [raw, p.id, p.lid, p.jid, p.phoneNumber].filter(Boolean).map(base);
-    if (ids.some((id) => selfIds.includes(id))) continue;
-    if (raw) targets.push(raw);
+    const id = String(p.id || "");
+    const lid = p.lid || (id.endsWith("@lid") ? id : "");
+    const pn = p.phoneNumber || p.jid || (id.endsWith("@s.whatsapp.net") ? id : "");
+
+    const ids = [lid, pn, id].filter(Boolean).map(base);
+    if (ids.some((x) => selfIds.includes(x))) continue;
+
+    const pick = lid || pn || id;
+    if (pick) targets.push(pick);
   }
   return targets;
 }
@@ -311,7 +418,7 @@ const HELP_TEXT =
   "1. Type *.play* and then the song name\n" +
   "2. Send it here\n\n" +
   "Example: .play Varnajaalam\n\n" +
-  "Then answer my call and enjoy the song.";
+  "Then answer my call and enjoy the song. Send *.endcall* any time to stop it.";
 
 async function handleMessage(sock, m) {
   const jid = m.key.remoteJid || "";
@@ -332,11 +439,29 @@ async function handleMessage(sock, m) {
   const lower = text.toLowerCase();
   const isPlay = lower === ".play" || lower.startsWith(".play ");
 
-  // Private chats: the user must confirm that the bot number is saved
-  if (!isGroup && REQUIRE_SAVE_CONTACT && !verified.has(jid)) {
-    if (/^(done|saved)\W*$/i.test(text)) {
+  // .endcall: only the person who started the current call can end it
+  if (lower === ".endcall") {
+    if (!currentCall) {
+      await sock.sendMessage(jid, { text: "There is no active call right now." }, { quoted: m });
+      return;
+    }
+    if (!senderIds(m).some((x) => currentCall.starterIds.includes(x))) {
+      await sock.sendMessage(jid, { text: "Only the person who started the call can end it." }, { quoted: m });
+      return;
+    }
+    currentCall.cancelRequested = true;
+    if (currentCall.call) {
+      try { currentCall.call.end(); } catch {}
+    }
+    return;
+  }
+
+  if (!isGroup) {
+    // The user confirms that the bot number is saved
+    if (REQUIRE_SAVE_CONTACT && !verified.has(jid) && /^(done|saved)\W*$/i.test(text)) {
       verified.add(jid);
       saveVerified();
+      markWelcomed(jid);
       await sock.sendMessage(
         jid,
         { text: "Thanks! Now type *.play* and the song name.\n\nExample: .play Varnajaalam" },
@@ -344,22 +469,35 @@ async function handleMessage(sock, m) {
       );
       return;
     }
-    const lastPrompt = helpSeen.get(jid) || 0;
-    if (Date.now() - lastPrompt < HELP_COOLDOWN_MS) return;
-    helpSeen.set(jid, Date.now());
-    await sendSavePrompt(sock, jid, m);
-    return;
+
+    // First message ever from this person: one welcome message, never repeated
+    if (!welcomed.has(jid)) {
+      markWelcomed(jid);
+      if (REQUIRE_SAVE_CONTACT && !verified.has(jid)) {
+        await sendSavePrompt(sock, jid, m);
+        return;
+      }
+      if (HELP_ON_ANY_MESSAGE && !isPlay) {
+        await sock.sendMessage(jid, { text: HELP_TEXT }, { quoted: m });
+        return;
+      }
+    }
+
+    // Not confirmed yet: stay quiet, except for a short answer to .play
+    if (REQUIRE_SAVE_CONTACT && !verified.has(jid)) {
+      if (isPlay) {
+        await sock.sendMessage(
+          jid,
+          { text: "Please save this number in your contacts and send *done* here first. Then type *.play* and the song name." },
+          { quoted: m }
+        );
+      }
+      return;
+    }
   }
 
-  // Any other message gets the usage help
-  if (!isPlay) {
-    if (isGroup || !HELP_ON_ANY_MESSAGE) return;
-    const last = helpSeen.get(jid) || 0;
-    if (Date.now() - last < HELP_COOLDOWN_MS) return;
-    helpSeen.set(jid, Date.now());
-    await sock.sendMessage(jid, { text: HELP_TEXT }, { quoted: m });
-    return;
-  }
+  // Everything below needs a command
+  if (!isPlay) return;
 
   const query = text.slice(5).trim();
 
@@ -400,6 +538,14 @@ async function handleMessage(sock, m) {
       await sock.sendMessage(jid, { text: "There is nobody else in this group to call." }, { quoted: m });
       return;
     }
+    if (groupTargets.length > GROUP_MAX_MEMBERS) {
+      await sock.sendMessage(
+        jid,
+        { text: `This group is too large for a group call (maximum ${GROUP_MAX_MEMBERS + 1} members including me).` },
+        { quoted: m }
+      );
+      return;
+    }
   } else {
     number = getNumber(m);
     if (!number) {
@@ -409,7 +555,13 @@ async function handleMessage(sock, m) {
   }
 
   // Lock immediately (before any await) so two users cannot start together
-  currentCall = { endsAt: Date.now() + 120000 };
+  const session = {
+    endsAt: Date.now() + 120000,
+    starterIds: senderIds(m),
+    call: null,
+    cancelRequested: false,
+  };
+  currentCall = session;
   let file = null;
   let ringTimer = null;
   let endTimer = null;
@@ -418,16 +570,20 @@ async function handleMessage(sock, m) {
   try {
     await sock.sendMessage(jid, { text: "Searching your song..." }, { quoted: m });
 
-    const song = await searchSong(query);
+    const song = await fetchSong(query);
     if (!song) {
       await sock.sendMessage(jid, { text: "Song not found. Try a different name." }, { quoted: m });
       return;
     }
+    file = song.file;
+
+    if (session.cancelRequested) {
+      await sock.sendMessage(jid, { text: "Call cancelled." }, { quoted: m });
+      return;
+    }
 
     let playSeconds = Math.min(song.duration > 0 ? song.duration : 300, MAX_SONG_SECONDS);
-    currentCall.endsAt = Date.now() + (playSeconds + 60) * 1000;
-
-    file = await downloadToTemp(song.download);
+    session.endsAt = Date.now() + (playSeconds + 60) * 1000;
 
     // Use the real file length so the call ends right when the song ends
     const realSeconds = await getDuration(file);
@@ -437,11 +593,16 @@ async function handleMessage(sock, m) {
       jid,
       {
         text: isGroup
-          ? `Starting a group call to play:\n${song.title}\n\nEveryone, please join the call.`
-          : `Calling you now to play:\n${song.title}\n\nPlease answer the call.`,
+          ? `Starting a group call to play:\n${song.title}\n\nEveryone, please join the call.\n\nSend *.endcall* to stop it.`
+          : `Calling you now to play:\n${song.title}\n\nPlease answer the call.\n\nSend *.endcall* to stop it.`,
       },
       { quoted: m }
     );
+
+    if (session.cancelRequested) {
+      await sock.sendMessage(jid, { text: "Call cancelled." }, { quoted: m });
+      return;
+    }
 
     console.log("Placing call to:", isGroup ? jid : number, "file:", file);
 
@@ -455,6 +616,10 @@ async function handleMessage(sock, m) {
       ? await voip.startGroupCall(jid, groupTargets, callOpts)
       : await voip.call(number, callOpts);
     console.log("voip.call returned, callId:", call.callId);
+    session.call = call;
+    if (session.cancelRequested) {
+      try { call.end(); } catch {}
+    }
     let connected = false;
 
     ringTimer = setTimeout(() => {
@@ -468,7 +633,7 @@ async function handleMessage(sock, m) {
     call.on("connected", () => {
       connected = true;
       clearTimeout(ringTimer);
-      currentCall.endsAt = Date.now() + Math.round(playSeconds * 1000) + END_DELAY_MS;
+      session.endsAt = Date.now() + Math.round(playSeconds * 1000) + END_DELAY_MS;
       endTimer = setTimeout(() => {
         console.log("Song finished, ending call");
         try { call.end(); } catch {}
@@ -486,7 +651,9 @@ async function handleMessage(sock, m) {
     try { call.end(); } catch {}
     console.log("call ended:", reason);
 
-    if (!connected) {
+    if (session.cancelRequested) {
+      await sock.sendMessage(jid, { text: "The call was ended." });
+    } else if (!connected) {
       await sock.sendMessage(jid, { text: "The call was not answered. Send .play again to retry." });
     }
   } catch (e) {
@@ -498,7 +665,7 @@ async function handleMessage(sock, m) {
     clearTimeout(ringTimer);
     clearTimeout(endTimer);
     clearTimeout(hardTimer);
-    currentCall = null;
+    if (currentCall === session) currentCall = null;
     if (file) fs.unlink(file, () => {});
   }
 }
