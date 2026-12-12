@@ -3,14 +3,22 @@ import os from "os";
 import { execFile } from "child_process";
 import path from "path";
 import { VoipClient } from "baileys-caller";
-import { AUTH_DIR } from "./link.js";
+import { AUTH_DIR, DATA } from "./link.js";
 
 const HELP_ON_ANY_MESSAGE = true; // reply with usage help to any private text message
 const MAX_SONG_SECONDS = 600;     // cut songs longer than 10 minutes
 const RING_TIMEOUT_MS = 45000;    // hang up if the user does not answer
 const HELP_COOLDOWN_MS = 60000;
 const END_DELAY_MS = 1500;        // hang up this long after the song ends
+const ENABLE_GROUP_CALLS = true;  // .play inside a group starts a group voice call
+const GROUP_ADMIN_ONLY = true;    // only group admins can start a group call
+const GROUP_RING_TIMEOUT_MS = 90000;
 const VOIP_CONNECT_TIMEOUT_MS = 60000;
+
+// Private users must save the bot number first (they confirm by sending "done")
+const REQUIRE_SAVE_CONTACT = true;
+const BOT_CONTACT_NAME = "Song Bot";
+const VERIFIED_FILE = path.join(DATA, "verified-users.json");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -101,6 +109,20 @@ export async function startVoip() {
 let currentCall = null; // { endsAt: number }
 const helpSeen = new Map();
 
+// Users who confirmed that they saved the bot number (kept across restarts)
+const verified = new Set();
+try {
+  for (const j of JSON.parse(fs.readFileSync(VERIFIED_FILE, "utf8"))) verified.add(j);
+} catch {}
+
+function saveVerified() {
+  try {
+    fs.writeFileSync(VERIFIED_FILE, JSON.stringify([...verified]));
+  } catch (e) {
+    console.log("Could not save verified users:", e.message);
+  }
+}
+
 function getText(m) {
   const msg = m.message || {};
   return (
@@ -177,6 +199,66 @@ function getDuration(file) {
   });
 }
 
+// True if the sender of this message is an admin of the group
+async function isGroupAdmin(sock, groupJid, m) {
+  try {
+    const meta = await sock.groupMetadata(groupJid);
+    const sender = m.key.participant || m.key.participantAlt || "";
+    const senderDigits = sender.split("@")[0].split(":")[0];
+    const alt = m.key.participantAlt || "";
+    const altDigits = alt.split("@")[0].split(":")[0];
+
+    return (meta.participants || []).some((p) => {
+      if (!p.admin) return false;
+      const ids = [p.id, p.lid, p.jid, p.phoneNumber]
+        .filter(Boolean)
+        .map((x) => String(x).split("@")[0].split(":")[0]);
+      return ids.includes(senderDigits) || (altDigits && ids.includes(altDigits));
+    });
+  } catch (e) {
+    console.log("Admin check failed:", e.message);
+    return false;
+  }
+}
+
+// Group members to call: everyone except the bot itself
+async function getGroupTargets(sock, groupJid) {
+  const meta = await sock.groupMetadata(groupJid);
+  const base = (x) => String(x || "").split("@")[0].split(":")[0];
+  const selfIds = [sock.user?.id, sock.user?.lid].filter(Boolean).map(base);
+
+  const targets = [];
+  for (const p of meta.participants || []) {
+    const raw = p.phoneNumber ?? p.jid ?? p.id ?? "";
+    const ids = [raw, p.id, p.lid, p.jid, p.phoneNumber].filter(Boolean).map(base);
+    if (ids.some((id) => selfIds.includes(id))) continue;
+    if (raw) targets.push(raw);
+  }
+  return targets;
+}
+
+const SAVE_TEXT =
+  "Before I can call you, please save this number in your contacts.\n\n" +
+  "Tap the contact card below and choose Save. WhatsApp often silences calls from unsaved numbers.\n\n" +
+  "After saving, send *done* here.";
+
+async function sendSavePrompt(sock, jid, m) {
+  await sock.sendMessage(jid, { text: SAVE_TEXT }, { quoted: m });
+
+  const botNumber = String(sock.user?.id || "").split("@")[0].split(":")[0];
+  if (!botNumber) return;
+
+  const vcard =
+    "BEGIN:VCARD\nVERSION:3.0\n" +
+    `FN:${BOT_CONTACT_NAME}\n` +
+    `TEL;type=CELL;type=VOICE;waid=${botNumber}:+${botNumber}\n` +
+    "END:VCARD";
+
+  await sock.sendMessage(jid, {
+    contacts: { displayName: BOT_CONTACT_NAME, contacts: [{ vcard }] },
+  });
+}
+
 const HELP_TEXT =
   "Hi! I can call you on WhatsApp and play any song.\n\n" +
   "1. Type *.play* and then the song name\n" +
@@ -186,7 +268,10 @@ const HELP_TEXT =
 
 async function handleMessage(sock, m) {
   const jid = m.key.remoteJid || "";
-  if (!jid || jid === "status@broadcast" || jid.endsWith("@g.us") || jid.endsWith("@newsletter")) return;
+  if (!jid || jid === "status@broadcast" || jid.endsWith("@newsletter")) return;
+
+  const isGroup = jid.endsWith("@g.us");
+  if (isGroup && !ENABLE_GROUP_CALLS) return;
 
   const text = getText(m).trim();
   if (!text) return;
@@ -194,9 +279,28 @@ async function handleMessage(sock, m) {
   const lower = text.toLowerCase();
   const isPlay = lower === ".play" || lower.startsWith(".play ");
 
+  // Private chats: the user must confirm that the bot number is saved
+  if (!isGroup && REQUIRE_SAVE_CONTACT && !verified.has(jid)) {
+    if (/^(done|saved)\W*$/i.test(text)) {
+      verified.add(jid);
+      saveVerified();
+      await sock.sendMessage(
+        jid,
+        { text: "Thanks! Now type *.play* and the song name.\n\nExample: .play Varnajaalam" },
+        { quoted: m }
+      );
+      return;
+    }
+    const lastPrompt = helpSeen.get(jid) || 0;
+    if (Date.now() - lastPrompt < HELP_COOLDOWN_MS) return;
+    helpSeen.set(jid, Date.now());
+    await sendSavePrompt(sock, jid, m);
+    return;
+  }
+
   // Any other message gets the usage help
   if (!isPlay) {
-    if (!HELP_ON_ANY_MESSAGE) return;
+    if (isGroup || !HELP_ON_ANY_MESSAGE) return;
     const last = helpSeen.get(jid) || 0;
     if (Date.now() - last < HELP_COOLDOWN_MS) return;
     helpSeen.set(jid, Date.now());
@@ -227,10 +331,28 @@ async function handleMessage(sock, m) {
     return;
   }
 
-  const number = getNumber(m);
-  if (!number) {
-    await sock.sendMessage(jid, { text: "Sorry, I could not find your phone number to call you." }, { quoted: m });
-    return;
+  let number = null;
+  let groupTargets = [];
+  if (isGroup) {
+    if (GROUP_ADMIN_ONLY && !(await isGroupAdmin(sock, jid, m))) {
+      await sock.sendMessage(jid, { text: "Only group admins can start a group call." }, { quoted: m });
+      return;
+    }
+    try {
+      groupTargets = await getGroupTargets(sock, jid);
+    } catch (e) {
+      console.log("Group members error:", e.message);
+    }
+    if (!groupTargets.length) {
+      await sock.sendMessage(jid, { text: "There is nobody else in this group to call." }, { quoted: m });
+      return;
+    }
+  } else {
+    number = getNumber(m);
+    if (!number) {
+      await sock.sendMessage(jid, { text: "Sorry, I could not find your phone number to call you." }, { quoted: m });
+      return;
+    }
   }
 
   // Lock immediately (before any await) so two users cannot start together
@@ -260,17 +382,25 @@ async function handleMessage(sock, m) {
     console.log("Song length (s):", playSeconds);
     await sock.sendMessage(
       jid,
-      { text: `Calling you now to play:\n${song.title}\n\nPlease answer the call.` },
+      {
+        text: isGroup
+          ? `Starting a group call to play:\n${song.title}\n\nEveryone, please join the call.`
+          : `Calling you now to play:\n${song.title}\n\nPlease answer the call.`,
+      },
       { quoted: m }
     );
 
-    console.log("Placing call to:", number, "file:", file);
+    console.log("Placing call to:", isGroup ? jid : number, "file:", file);
 
     // durationMs is large on purpose: the library default is 2 minutes, which would cut the song
-    const call = await voip.call(number, {
+    const callOpts = {
       audioSource: file,
       durationMs: Math.round(playSeconds * 1000) + 120000,
-    });
+      useVideo: false, // voice call only
+    };
+    const call = isGroup
+      ? await voip.startGroupCall(jid, groupTargets, callOpts)
+      : await voip.call(number, callOpts);
     console.log("voip.call returned, callId:", call.callId);
     let connected = false;
 
@@ -279,9 +409,9 @@ async function handleMessage(sock, m) {
         console.log("Ring timeout, ending call");
         try { call.end(); } catch {}
       }
-    }, RING_TIMEOUT_MS);
+    }, isGroup ? GROUP_RING_TIMEOUT_MS : RING_TIMEOUT_MS);
 
-    call.on("ringing", () => console.log("EVENT ringing", number));
+    call.on("ringing", () => console.log("EVENT ringing", isGroup ? jid : number));
     call.on("connected", () => {
       connected = true;
       clearTimeout(ringTimer);
@@ -290,7 +420,7 @@ async function handleMessage(sock, m) {
         console.log("Song finished, ending call");
         try { call.end(); } catch {}
       }, Math.round(playSeconds * 1000) + END_DELAY_MS);
-      console.log("EVENT connected", number);
+      console.log("EVENT connected", isGroup ? jid : number);
     });
     call.on("ended", (r) => console.log("EVENT ended:", r));
     call.on("error", (e) => console.log("EVENT error:", e && e.message ? e.message : e));
