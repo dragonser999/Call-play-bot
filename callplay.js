@@ -17,8 +17,13 @@ const VOIP_CONNECT_TIMEOUT_MS = 60000;
 
 // Private users must save the bot number first (they confirm by sending "done")
 const REQUIRE_SAVE_CONTACT = true;
-const BOT_CONTACT_NAME = "Song Bot";
+const BOT_CONTACT_NAME = "Song Call Bot";
 const VERIFIED_FILE = path.join(DATA, "verified-users.json");
+
+// Save every new person who messages the bot into the bot account's contacts
+const AUTO_SAVE_CONTACTS = true;
+const CONTACT_NAME_PREFIX = "Song Call Bot"; // saved as "Song Call Bot +919876543210"
+const SAVED_FILE = path.join(DATA, "saved-contacts.json");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -120,6 +125,48 @@ function saveVerified() {
     fs.writeFileSync(VERIFIED_FILE, JSON.stringify([...verified]));
   } catch (e) {
     console.log("Could not save verified users:", e.message);
+  }
+}
+
+// Contacts already saved by the bot (kept across restarts)
+const savedContacts = new Set();
+const savingNow = new Set();
+let warnedNoContactApi = false;
+try {
+  for (const j of JSON.parse(fs.readFileSync(SAVED_FILE, "utf8"))) savedContacts.add(j);
+} catch {}
+
+async function saveSenderContact(sock, m) {
+  const jid = m.key.remoteJid || "";
+  if (savedContacts.has(jid) || savingNow.has(jid)) return;
+
+  const number = getNumber(m);
+  if (!number) return; // phone number unknown (LID only)
+
+  if (typeof sock.addOrEditContact !== "function") {
+    if (!warnedNoContactApi) {
+      warnedNoContactApi = true;
+      console.log("addOrEditContact is not available in this Baileys version.");
+    }
+    return;
+  }
+
+  savingNow.add(jid);
+  try {
+    await sock.addOrEditContact(`${number}@s.whatsapp.net`, {
+      fullName: `${CONTACT_NAME_PREFIX} +${number}`,
+      firstName: CONTACT_NAME_PREFIX,
+      saveOnPrimaryAddressbook: true,
+    });
+    savedContacts.add(jid);
+    try {
+      fs.writeFileSync(SAVED_FILE, JSON.stringify([...savedContacts]));
+    } catch {}
+    console.log("Contact saved:", number);
+  } catch (e) {
+    console.log("Could not save contact:", e.message);
+  } finally {
+    savingNow.delete(jid);
   }
 }
 
@@ -271,6 +318,12 @@ async function handleMessage(sock, m) {
   if (!jid || jid === "status@broadcast" || jid.endsWith("@newsletter")) return;
 
   const isGroup = jid.endsWith("@g.us");
+
+  // Save the sender in the bot's contacts as soon as they message in private
+  if (!isGroup && AUTO_SAVE_CONTACTS) {
+    saveSenderContact(sock, m).catch((e) => console.log("Save contact error:", e.message));
+  }
+
   if (isGroup && !ENABLE_GROUP_CALLS) return;
 
   const text = getText(m).trim();
