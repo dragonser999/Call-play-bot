@@ -18,12 +18,11 @@ const VOIP_CONNECT_TIMEOUT_MS = 60000;
 
 // Private users must save the bot number first (they confirm by sending "done")
 const REQUIRE_SAVE_CONTACT = true;
-const BOT_CONTACT_NAME = "Song Call Bot";
+const BOT_CONTACT_NAME = "Song Call Bot"; // name shown on the contact card sent to users
 const VERIFIED_FILE = path.join(DATA, "verified-users.json");
 
-// Save every new person who messages the bot into the bot account's contacts
+// Save every new person who messages the bot into the bot account's contacts (with a random name)
 const AUTO_SAVE_CONTACTS = true;
-const CONTACT_NAME_PREFIX = "Song Call Bot"; // saved as "Song Call Bot +919876543210"
 const SAVED_FILE = path.join(DATA, "saved-contacts.json");
 const WELCOMED_FILE = path.join(DATA, "welcomed-users.json");
 
@@ -153,6 +152,24 @@ function markWelcomed(jid) {
   }
 }
 
+// Random human-looking names for the contacts the bot saves (e.g. "Noah Carter")
+const FIRST_NAMES = [
+  "Noah", "Liam", "Ethan", "Lucas", "Mason", "Logan", "Jacob", "Aiden", "Caleb", "Owen",
+  "Ryan", "Dylan", "Nathan", "Isaac", "Julian", "Leo", "Adrian", "Elias", "Felix", "Hugo",
+  "Emma", "Olivia", "Sophia", "Mia", "Ava", "Isla", "Zoe", "Nora", "Lily", "Ella",
+  "Aria", "Chloe", "Layla", "Maya", "Ruby", "Grace", "Hazel", "Ivy", "Luna", "Stella",
+];
+const LAST_NAMES = [
+  "Carter", "Hayes", "Brooks", "Foster", "Reed", "Parker", "Bennett", "Cooper", "Ward", "Hughes",
+  "Morgan", "Bell", "Murphy", "Rivera", "Cook", "Rogers", "Gray", "Price", "Jenkins", "Perry",
+  "Powell", "Long", "Patterson", "Ross", "Henry", "Coleman", "Sanders", "Webb", "Fisher", "Ellis",
+];
+
+function randomContactName() {
+  const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+  return `${pick(FIRST_NAMES)} ${pick(LAST_NAMES)}`;
+}
+
 async function saveSenderContact(sock, m) {
   const jid = m.key.remoteJid || "";
   if (savedContacts.has(jid) || savingNow.has(jid)) return;
@@ -170,16 +187,17 @@ async function saveSenderContact(sock, m) {
 
   savingNow.add(jid);
   try {
+    const fullName = randomContactName();
     await sock.addOrEditContact(`${number}@s.whatsapp.net`, {
-      fullName: `${CONTACT_NAME_PREFIX} +${number}`,
-      firstName: CONTACT_NAME_PREFIX,
+      fullName,
+      firstName: fullName.split(" ")[0],
       saveOnPrimaryAddressbook: true,
     });
     savedContacts.add(jid);
     try {
       fs.writeFileSync(SAVED_FILE, JSON.stringify([...savedContacts]));
     } catch {}
-    console.log("Contact saved:", number);
+    console.log("Contact saved:", number, "as", fullName);
   } catch (e) {
     console.log("Could not save contact:", e.message);
   } finally {
