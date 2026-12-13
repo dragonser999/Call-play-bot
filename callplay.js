@@ -18,10 +18,10 @@ const VOIP_CONNECT_TIMEOUT_MS = 60000;
 
 // Private users must save the bot number first (they confirm by sending "done")
 const REQUIRE_SAVE_CONTACT = true;
-const BOT_CONTACT_NAME = "Song Call Bot"; // name shown on the contact card sent to users
+const BOT_CONTACT_NAME = "Sot";
 const VERIFIED_FILE = path.join(DATA, "verified-users.json");
 
-// Save every new person who messages the bot into the bot account's contacts (with a random name)
+// Save every new person who messages the bot into the bot account's contacts
 const AUTO_SAVE_CONTACTS = true;
 const SAVED_FILE = path.join(DATA, "saved-contacts.json");
 const WELCOMED_FILE = path.join(DATA, "welcomed-users.json");
@@ -112,7 +112,7 @@ export async function startVoip() {
 }
 
 // Only one call at a time
-let currentCall = null; // { endsAt, starterIds, call, cancelRequested }
+let currentCall = null; // { endsAt: number }
 
 // Users who confirmed that they saved the bot number (kept across restarts)
 const verified = new Set();
@@ -454,11 +454,15 @@ async function handleMessage(sock, m) {
   const text = getText(m).trim();
   if (!text) return;
 
-  const lower = text.toLowerCase();
-  const isPlay = lower === ".play" || lower.startsWith(".play ");
+  // Commands work with or without a space after the dot: ".play song" and ". play song"
+  const cmd = /^\.\s*(play|endcall)(?:\s+([\s\S]*))?$/i.exec(text);
+  const command = cmd ? cmd[1].toLowerCase() : "";
+  const isPlay = command === "play";
+  const isEnd = command === "endcall";
+  const playQuery = isPlay ? (cmd[2] || "").trim() : "";
 
   // .endcall: only the person who started the current call can end it
-  if (lower === ".endcall") {
+  if (isEnd) {
     if (!currentCall) {
       await sock.sendMessage(jid, { text: "There is no active call right now." }, { quoted: m });
       return;
@@ -517,7 +521,7 @@ async function handleMessage(sock, m) {
   // Everything below needs a command
   if (!isPlay) return;
 
-  const query = text.slice(5).trim();
+  const query = playQuery;
 
   if (!query) {
     await sock.sendMessage(
